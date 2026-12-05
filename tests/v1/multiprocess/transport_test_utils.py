@@ -4,14 +4,24 @@
 # Standard
 from typing import Any, Literal
 from urllib.parse import urlsplit
+import importlib.util
+
+# Third Party
+import pytest
 
 # First Party
 from lmcache.v1.multiprocess.config import MPServerConfig
 from lmcache.v1.multiprocess.transport.base import RequestServer
 from lmcache.v1.multiprocess.transport.server_factory import create_request_server
 
-RequestTransport = Literal["zmq", "grpc"]
-REQUEST_TRANSPORTS: tuple[RequestTransport, ...] = ("zmq", "grpc")
+RequestTransport = Literal["grpc"]
+REQUEST_TRANSPORTS: tuple[RequestTransport, ...] = ("grpc",)
+
+# The native gRPC server needs pygrpc-native, which is installed separately.
+requires_pygrpc_native = pytest.mark.skipif(
+    importlib.util.find_spec("pygrpc_native") is None,
+    reason="pygrpc-native is not installed",
+)
 
 
 def request_server_url(transport: RequestTransport, port: int) -> str:
@@ -24,8 +34,7 @@ def request_server_url(transport: RequestTransport, port: int) -> str:
     Returns:
         A transport-specific request URL.
     """
-    scheme = "tcp" if transport == "zmq" else "grpc"
-    return f"{scheme}://127.0.0.1:{port}"
+    return f"{transport}://127.0.0.1:{port}"
 
 
 def request_server_config(

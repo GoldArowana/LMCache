@@ -1,0 +1,267 @@
+name: LMCache 5993 isolated source validation 4b6c843c
+
+on:
+  push:
+    branches: [codex-ci/lmcache5993-native4b6c843c-validation]
+
+permissions:
+  contents: read
+
+env:
+  SOURCE_COMMIT: "0a3970d78fece16e9dfe9ba111f7296b205334cb"
+  SOURCE_TREE: "febbb097a13b7b9f87f4997b35107227773b2316"
+  OLD_AUTHOR_HEAD: "1df784fb6f0829fd5f6a74481b0758dc876cd38b"
+  UPSTREAM_DEV: "eb57133a7fbf5fd9e710867abba4317733cedde9"
+  UPSTREAM_TREE: "f283d2deb7d11e5e6e88b713df9e7910676c7e1c"
+  WORKFLOW_PATH: ".github/workflows/codex-lmcache5993-validation-4b6c843c.yml"
+  LMCACHE_TRACK_USAGE: "false"
+  PYTHONDONTWRITEBYTECODE: "1"
+  PIP_NO_CACHE_DIR: "1"
+  LC_ALL: "en_US.UTF-8"
+  PYTHONHASHSEED: "0"
+
+jobs:
+  verify:
+    name: "LMCache validation (${{ matrix.lane }})"
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ matrix.budget }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - lane: cpu-cli
+            budget: 45
+          - lane: bilingual-docs
+            budget: 25
+          - lane: code-quality
+            budget: 30
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@20cf305ff2072d973412fa9b1e3a4f227bda3c76
+        with:
+          egress-policy: audit
+      - name: Checkout workflow event
+        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8
+        with:
+          repository: GoldArowana/LMCache
+          ref: ${{ github.sha }}
+          fetch-depth: 4
+          path: event
+          persist-credentials: false
+      - name: Checkout exact validation-only source
+        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8
+        with:
+          repository: GoldArowana/LMCache
+          ref: ${{ env.SOURCE_COMMIT }}
+          fetch-depth: 0
+          path: source
+          persist-credentials: false
+      - name: Checkout upstream docs baseline
+        if: matrix.lane == 'bilingual-docs'
+        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8
+        with:
+          repository: LMCache/LMCache
+          ref: ${{ env.UPSTREAM_DEV }}
+          path: baseline
+          persist-credentials: false
+      - name: Verify checkout identities and source scope
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/lmcache-evidence"
+          test "$GITHUB_REPOSITORY" = GoldArowana/LMCache
+          test "$GITHUB_REF" = refs/heads/codex-ci/lmcache5993-native4b6c843c-validation
+          test "$GITHUB_EVENT_NAME" = push
+          test "$GITHUB_SHA" != "$SOURCE_COMMIT"
+          test "$(git -C event remote get-url origin)" = https://github.com/GoldArowana/LMCache
+          test "$(git -C event rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git -C event show -s --format=%P "$GITHUB_SHA")" = "$SOURCE_COMMIT"
+          test "$(git -C event diff --name-status "$SOURCE_COMMIT" "$GITHUB_SHA")" = "$(printf 'A\t%s' "$WORKFLOW_PATH")"
+          test "$(git -C source remote get-url origin)" = https://github.com/GoldArowana/LMCache
+          test "$(git -C source rev-parse HEAD)" = "$SOURCE_COMMIT"
+          test "$(git -C source rev-parse 'HEAD^{tree}')" = "$SOURCE_TREE"
+          test "$(git -C source show -s --format=%P HEAD)" = "$OLD_AUTHOR_HEAD $UPSTREAM_DEV"
+          test "$(git -C source rev-parse "$UPSTREAM_DEV^{tree}")" = "$UPSTREAM_TREE"
+          diff -u <(printf 'M\t%s\n' docs/source/cli/quota.rst lmcache/cli/commands/quota/get_command.py \
+            lmcache/cli/commands/quota/list_command.py tests/cli/commands/quota/test_quota.py) \
+            <(git -C source diff --name-status "$UPSTREAM_DEV" "$SOURCE_COMMIT")
+          if test -d baseline; then
+            test "$(git -C baseline remote get-url origin)" = https://github.com/LMCache/LMCache
+            test "$(git -C baseline rev-parse HEAD)" = "$UPSTREAM_DEV"
+            test "$(git -C baseline rev-parse 'HEAD^{tree}')" = "$UPSTREAM_TREE"
+          fi
+          for checkout in event source baseline; do
+            if test -d "$checkout"; then
+              git -C "$checkout" diff HEAD --exit-code
+              test -z "$(git -C "$checkout" status --porcelain=v1 --untracked-files=all)"
+            fi
+          done
+          printf '%s\n' "EVENT_COMMIT=$GITHUB_SHA" "EVENT_TREE=$(git -C event rev-parse 'HEAD^{tree}')" \
+            "SOURCE_COMMIT=$SOURCE_COMMIT" "SOURCE_TREE=$SOURCE_TREE" \
+            "OLD_AUTHOR_HEAD=$OLD_AUTHOR_HEAD" "UPSTREAM_DEV=$UPSTREAM_DEV" "UPSTREAM_TREE=$UPSTREAM_TREE" \
+            | tee "$RUNNER_TEMP/lmcache-evidence/identity.txt"
+      - name: Set up CPU test Python
+        if: matrix.lane == 'cpu-cli'
+        uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548
+        with:
+          python-version: "3.12"
+      - name: Free disk space on the disposable runner using the upstream action
+        if: matrix.lane == 'cpu-cli'
+        uses: ./source/.github/actions/free-disk-space
+      - name: Set up Node.js for existing CPU-suite checks
+        if: matrix.lane == 'cpu-cli'
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: "22"
+      - name: Bootstrap the supported CPU suite
+        if: matrix.lane == 'cpu-cli'
+        id: cpu-bootstrap
+        working-directory: source
+        run: |
+          set -euo pipefail
+          ev="$RUNNER_TEMP/lmcache-evidence"
+          (sudo apt-get update -qq && sudo apt-get install -y ffmpeg) 2>&1 | tee "$ev/ffmpeg-install.log"
+          (
+            python -m pip install --upgrade pip
+            python -m pip install vllm
+            python -m pip install -r requirements/test.txt
+            python -m pip install -r requirements/common.txt
+            NO_GPU_EXT=1 python -m pip install -e . --no-build-isolation
+          ) 2>&1 | tee "$ev/cpu-bootstrap.log"
+          python --version | tee "$ev/cpu-python.txt"
+          python -m pip list --format=json > "$ev/cpu-packages.json"
+          git diff HEAD --exit-code
+      - name: Verify installed CLI and its adjacent paths
+        if: matrix.lane == 'cpu-cli'
+        working-directory: source
+        run: |
+          set -euo pipefail
+          ev="$RUNNER_TEMP/lmcache-evidence"
+          (cd "$RUNNER_TEMP" && lmcache --help) > "$ev/cli-help.txt"
+          python -m pytest -q tests/cli/commands/quota/test_quota.py tests/cli/commands/test_quota_http.py \
+            tests/cli/commands/test_coordinator.py tests/cli/commands/query/test_query.py 2>&1 | tee "$ev/focused-cli.log"
+      - name: Run the normal representative CPU suite
+        if: ${{ !cancelled() && matrix.lane == 'cpu-cli' && steps.cpu-bootstrap.outcome == 'success' }}
+        working-directory: source
+        env:
+          RUN_DEVDAX_L1_INTEGRATION: "1"
+          RUN_DAX_L2_INTEGRATION: "1"
+          LMCACHE_TEST_DEVDAX_L1_PATHS: ""
+        run: |
+          set -euo pipefail
+          python -m pytest -m 'not (cuda or musa or xpu or npu or neuron or rbln)' 2>&1 \
+            | tee "$RUNNER_TEMP/lmcache-evidence/cpu-pytest.log"
+      - name: Set up documentation and hook Python
+        if: matrix.lane != 'cpu-cli'
+        uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548
+        with:
+          python-version: |
+            3.12
+            3.13
+      - name: Compare strict documentation builds in English and Chinese
+        if: matrix.lane == 'bilingual-docs'
+        run: |
+          set -euo pipefail
+          ev="$RUNNER_TEMP/lmcache-evidence"
+          cmp baseline/requirements/docs.txt source/requirements/docs.txt
+          python3.13 -m pip install -r source/requirements/docs.txt 2>&1 | tee "$ev/docs-install.log"
+          python3.13 -m pip list --format=json > "$ev/docs-packages.json"
+          for language in en zh_CN; do
+            for checkout in baseline source; do
+              label="$checkout-$language"
+              build="$RUNNER_TEMP/docs-$label"
+              make -C "$checkout/docs" clean BUILDDIR="$build" > "$ev/docs-$label-clean.log" 2>&1
+              result=0
+              SPHINX_LANGUAGE="$language" timeout 240s make -C "$checkout/docs" html \
+                BUILDDIR="$build" SPHINXOPTS='-W --keep-going -N' > "$ev/docs-$label.log" 2>&1 || result=$?
+              printf '%s\n' "$result" > "$ev/docs-$label.exit"
+              printf '%s\t%s\n' "$label" "$result"
+              if test -f "$build/html/cli/quota.html" && test -f "$build/html/objects.inv"; then
+                install -D "$build/html/cli/quota.html" "$ev/rendered/$label/quota.html"
+                install -D "$build/html/objects.inv" "$ev/rendered/$label/objects.inv"
+              fi
+            done
+          done
+          python3.13 - "$ev" <<'PY'
+          from collections import Counter
+          from html.parser import HTMLParser
+          import json
+          from pathlib import Path
+          import re
+          import sys
+
+          class AnchorParser(HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.ids = set()
+
+              def handle_starttag(self, tag, attrs):
+                  self.ids.update(value for name, value in attrs if name == "id")
+
+          def quota_anchors(file):
+              parser = AnchorParser()
+              parser.feed(file.read_text())
+              return parser.ids
+
+          evidence = Path(sys.argv[1])
+          results = {}
+          failure = False
+          for language in ("en", "zh_CN"):
+              diagnostics = {}
+              anchors = {}
+              for checkout in ("baseline", "source"):
+                  label = f"{checkout}-{language}"
+                  code = int((evidence / f"docs-{label}.exit").read_text())
+                  quota_html = evidence / "rendered" / label / "quota.html"
+                  rendered = quota_html.is_file()
+                  anchors[checkout] = quota_anchors(quota_html) if rendered else set()
+                  counts = Counter()
+                  for line in (evidence / f"docs-{label}.log").read_text(errors="replace").splitlines():
+                      if re.search(r"\b(WARNING|ERROR|CRITICAL): ", line):
+                          normalized = re.sub(r"/[^ :]+/(?:baseline|source)/docs/source/", "docs/source/", line)
+                          normalized = re.sub(r"(docs/source/cli/quota\.rst):\d+(?=:)", r"\1", normalized)
+                          counts[normalized] += 1
+                  diagnostics[checkout] = counts
+                  results[label] = {"strict_exit": code, "rendered_quota": rendered, "diagnostic_count": sum(counts.values())}
+                  failure |= not rendered or code not in (0, 2) or (code == 2 and not counts)
+              added = diagnostics["source"] - diagnostics["baseline"]
+              required_anchors = {"lmcache-quota", "set", "get", "list", "delete"}
+              missing_anchors = required_anchors - anchors["source"]
+              controls_missing_on_baseline = required_anchors - anchors["baseline"]
+              results[language] = {"additional_diagnostics": dict(added), "missing_anchors": sorted(missing_anchors),
+                                   "controls_missing_on_baseline": sorted(controls_missing_on_baseline)}
+              failure |= bool(added or missing_anchors or controls_missing_on_baseline)
+              failure |= results[f"source-{language}"]["strict_exit"] == 2 and results[f"baseline-{language}"]["strict_exit"] == 0
+          (evidence / "docs-result.json").write_text(json.dumps(results, indent=2) + "\n")
+          print(json.dumps(results, indent=2))
+          raise SystemExit(int(failure))
+          PY
+      - name: Execute upstream pre-commit hooks
+        if: matrix.lane == 'code-quality'
+        working-directory: source
+        run: |
+          set -euo pipefail
+          ev="$RUNNER_TEMP/lmcache-evidence"
+          export PRE_COMMIT_HOME="$RUNNER_TEMP/lmcache-hooks"
+          python -m pip install pre-commit 2>&1 | tee "$ev/pre-commit-install.log"
+          python -m pre_commit --version | tee "$ev/pre-commit-version.txt"
+          python -m pre_commit run --all-files --color=never 2>&1 | tee "$ev/pre-commit.log"
+      - name: Always verify tracked bytes in every checkout
+        if: always()
+        run: |
+          set -u
+          ev="$RUNNER_TEMP/lmcache-evidence"
+          mkdir -p "$ev"
+          result=0
+          for checkout in event source baseline; do
+            if test -d "$checkout/.git"; then
+              git -C "$checkout" diff HEAD --exit-code > "$ev/$checkout-tracked-diff.patch" || result=1
+            fi
+          done
+          exit "$result"
+      - name: Save provenance and raw validation outcomes
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: lmcache-5993-${{ matrix.lane }}-evidence
+          path: ${{ runner.temp }}/lmcache-evidence/
+          retention-days: 7

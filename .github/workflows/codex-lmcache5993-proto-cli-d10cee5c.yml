@@ -1,0 +1,161 @@
+name: LMCache 5993 focused proto and CLI d10cee5c
+
+on:
+  push:
+    branches: [codex-ci/lmcache5993-natived10cee5c-proto-cli]
+
+permissions:
+  contents: read
+
+env:
+  SOURCE_COMMIT: "5fb1e9af231ed02ddeb40c5d46d39daf5d98e73a"
+  SOURCE_TREE: "10d3de5c5eb8fc140132d0d589c80ec1dec4f470"
+  OLD_AUTHOR_HEAD: "1df784fb6f0829fd5f6a74481b0758dc876cd38b"
+  UPSTREAM_DEV: "b0ee744e1c2c99ea7d0b6737359880b2b1959bcf"
+  UPSTREAM_TREE: "7531240f14bbd3948035795e00b7b8d89ffe71c2"
+  WORKFLOW_PATH: ".github/workflows/codex-lmcache5993-proto-cli-d10cee5c.yml"
+  LMCACHE_TRACK_USAGE: "false"
+  PYTHONDONTWRITEBYTECODE: "1"
+  PIP_NO_CACHE_DIR: "1"
+  LC_ALL: "en_US.UTF-8"
+  PYTHONHASHSEED: "0"
+
+jobs:
+  focused:
+    name: LMCache focused validation (proto-cli)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@20cf305ff2072d973412fa9b1e3a4f227bda3c76
+        with:
+          egress-policy: audit
+      - name: Checkout workflow event
+        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8
+        with:
+          repository: GoldArowana/LMCache
+          ref: ${{ github.sha }}
+          fetch-depth: 4
+          path: event
+          persist-credentials: false
+      - name: Checkout exact validation-only source
+        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8
+        with:
+          repository: GoldArowana/LMCache
+          ref: ${{ env.SOURCE_COMMIT }}
+          fetch-depth: 0
+          path: source
+          persist-credentials: false
+      - name: Verify checkout identities and source scope
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/lmcache-evidence"
+          test "$GITHUB_REPOSITORY" = GoldArowana/LMCache
+          test "$GITHUB_REF" = refs/heads/codex-ci/lmcache5993-natived10cee5c-proto-cli
+          test "$GITHUB_EVENT_NAME" = push
+          test "$GITHUB_SHA" != "$SOURCE_COMMIT"
+          test "$(git -C event remote get-url origin)" = https://github.com/GoldArowana/LMCache
+          test "$(git -C event rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git -C event show -s --format=%P "$GITHUB_SHA")" = "$SOURCE_COMMIT"
+          test "$(git -C event diff --name-status "$SOURCE_COMMIT" "$GITHUB_SHA")" = "$(printf 'A\t%s' "$WORKFLOW_PATH")"
+          test "$(git -C source remote get-url origin)" = https://github.com/GoldArowana/LMCache
+          test "$(git -C source rev-parse HEAD)" = "$SOURCE_COMMIT"
+          test "$(git -C source rev-parse 'HEAD^{tree}')" = "$SOURCE_TREE"
+          test "$(git -C source show -s --format=%P HEAD)" = "$OLD_AUTHOR_HEAD $UPSTREAM_DEV"
+          test "$(git -C source rev-parse "$UPSTREAM_DEV^{tree}")" = "$UPSTREAM_TREE"
+          diff -u <(printf 'M\t%s\n' docs/source/cli/quota.rst lmcache/cli/commands/quota/get_command.py \
+            lmcache/cli/commands/quota/list_command.py tests/cli/commands/quota/test_quota.py) \
+            <(git -C source diff --name-status "$UPSTREAM_DEV" "$SOURCE_COMMIT")
+          if test -d baseline; then
+            test "$(git -C baseline remote get-url origin)" = https://github.com/LMCache/LMCache
+            test "$(git -C baseline rev-parse HEAD)" = "$UPSTREAM_DEV"
+            test "$(git -C baseline rev-parse 'HEAD^{tree}')" = "$UPSTREAM_TREE"
+          fi
+          for checkout in event source baseline; do
+            if test -d "$checkout"; then
+              git -C "$checkout" diff HEAD --exit-code
+              test -z "$(git -C "$checkout" status --porcelain=v1 --untracked-files=all)"
+            fi
+          done
+          printf '%s\n' "EVENT_COMMIT=$GITHUB_SHA" "EVENT_TREE=$(git -C event rev-parse 'HEAD^{tree}')" \
+            "SOURCE_COMMIT=$SOURCE_COMMIT" "SOURCE_TREE=$SOURCE_TREE" \
+            "OLD_AUTHOR_HEAD=$OLD_AUTHOR_HEAD" "UPSTREAM_DEV=$UPSTREAM_DEV" "UPSTREAM_TREE=$UPSTREAM_TREE" \
+            | tee "$RUNNER_TEMP/lmcache-evidence/identity.txt"
+      - name: Set up CPU test Python
+        uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548
+        with:
+          python-version: "3.12"
+      - name: Free disk space on the disposable runner using the upstream action
+        uses: ./source/.github/actions/free-disk-space
+      - name: Bootstrap the supported CPU suite
+        id: cpu-bootstrap
+        working-directory: source
+        run: |
+          set -euo pipefail
+          ev="$RUNNER_TEMP/lmcache-evidence"
+          (sudo apt-get update -qq && sudo apt-get install -y ffmpeg) 2>&1 | tee "$ev/ffmpeg-install.log"
+          (
+            python -m pip install --upgrade pip
+            python -m pip install vllm
+            python -m pip install -r requirements/test.txt
+            python -m pip install -r requirements/common.txt
+            NO_GPU_EXT=1 python -m pip install -e . --no-build-isolation
+          ) 2>&1 | tee "$ev/cpu-bootstrap.log"
+          python --version | tee "$ev/cpu-python.txt"
+          python -m pip list --format=json > "$ev/cpu-packages.json"
+          git diff HEAD --exit-code
+      - name: Regenerate and check current transport and memory orchestrator bindings
+        working-directory: source
+        run: |
+          set -euo pipefail
+          ev="$RUNNER_TEMP/lmcache-evidence"
+          python -m venv "$RUNNER_TEMP/lmcache-proto"
+          proto_python="$RUNNER_TEMP/lmcache-proto/bin/python"
+          "$proto_python" -m pip install --requirement requirements/proto.txt 2>&1 | tee "$ev/proto-bootstrap.log"
+          "$proto_python" - <<'PY' | tee "$ev/proto-toolchain.txt"
+          from importlib.metadata import version
+          from pathlib import Path
+
+          for row in Path("requirements/proto.txt").read_text().splitlines():
+              if not row or row.lstrip().startswith("#"):
+                  continue
+              package, pinned = row.split("==", 1)
+              assert version(package) == pinned, (package, version(package), pinned)
+              print(f"{package}=={pinned}")
+          PY
+          "$proto_python" lmcache/v1/transport/grpc/_proto_gen/_generate.py 2>&1 | tee "$ev/proto-generation.log"
+          find lmcache/v1/transport/grpc/_proto_gen lmcache/v1/memory_orchestrator/_proto_gen \
+            -type f -name '*_pb2*.py' -print0 | sort -z | xargs -0 -r sha256sum > "$ev/generated-bindings.sha256"
+          grep -q 'lmcache/v1/transport/grpc/_proto_gen/' "$ev/generated-bindings.sha256"
+          grep -q 'lmcache/v1/memory_orchestrator/_proto_gen/' "$ev/generated-bindings.sha256"
+          git diff HEAD --exit-code
+      - name: Verify installed CLI and its adjacent paths
+        working-directory: source
+        run: |
+          set -euo pipefail
+          ev="$RUNNER_TEMP/lmcache-evidence"
+          python -m pip list --format=json > "$ev/focused-runtime-packages.json"
+          (cd "$RUNNER_TEMP" && lmcache --help) > "$ev/cli-help.txt"
+          python -m pytest -q tests/cli/commands/quota/test_quota.py tests/cli/commands/test_quota_http.py \
+            tests/cli/commands/test_coordinator.py tests/cli/commands/query/test_query.py \
+            tests/cli/commands/test_server.py tests/v1/memory_orchestrator 2>&1 | tee "$ev/focused-cli.log"
+      - name: Always verify tracked bytes in every checkout
+        if: always()
+        run: |
+          set -u
+          ev="$RUNNER_TEMP/lmcache-evidence"
+          mkdir -p "$ev"
+          result=0
+          for checkout in event source baseline; do
+            if test -d "$checkout/.git"; then
+              git -C "$checkout" diff HEAD --exit-code > "$ev/$checkout-tracked-diff.patch" || result=1
+            fi
+          done
+          exit "$result"
+      - name: Save provenance and raw validation outcomes
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: lmcache-5993-focused-proto-cli-evidence
+          path: ${{ runner.temp }}/lmcache-evidence/
+          retention-days: 7
